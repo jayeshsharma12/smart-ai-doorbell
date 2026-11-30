@@ -1,19 +1,13 @@
-
 #include "esp_camera.h"
 #include <WiFi.h>
 #include <WebServer.h>
+#include "esp_http_server.h"
 
-// ==================================
-// WIFI SETTINGS
-// ==================================
+// Wi-Fi details
+const char* ssid = "Mercury";
+const char* password = "Cmr1t#2026";
 
-const char* ssid = "YOUR_WIFI_NAME";
-const char* password = "YOUR_WIFI_PASSWORD";
-
-// ==================================
-// AI THINKER ESP32-CAM PIN CONFIG
-// ==================================
-
+// AI Thinker ESP32-CAM pin configuration
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
 #define XCLK_GPIO_NUM      0
@@ -33,49 +27,152 @@ const char* password = "YOUR_WIFI_PASSWORD";
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-// ==================================
-// COMPONENT PINS
-// ==================================
-
-#define BUTTON_PIN 14
-#define BUZZER_PIN 13
-
-// ==================================
-// WEB SERVER
-// ==================================
-
 WebServer server(80);
+httpd_handle_t streamServer = NULL;
 
-bool doorbellPressed = false;
+volatile bool visitorDetected = false;
+unsigned long alertTime = 0;
 
-bool buzzerActive = false;
-unsigned long buzzerStart = 0;
+// Website displayed on the camera IP
+const char webpage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<title>Smart AI Doorbell</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body {
+  font-family: Arial;
+  text-align: center;
+  background: #edf2f7;
+}
+h1 { color: #183b56; }
+img {
+  width: 95%;
+  max-width: 650px;
+  border-radius: 12px;
+}
+#alert {
+  padding: 15px;
+  margin: 15px;
+  border-radius: 10px;
+  background: #dbeafe;
+}
+</style>
+</head>
+<body>
 
-unsigned long lastButtonTime = 0;
-const unsigned long debounceDelay = 50;
+<h1>Smart AI Doorbell</h1>
 
-// ==================================
-// BUZZER FUNCTION
-// ==================================
+<div id="alert">Waiting for visitor...</div>
 
-void ringDoorbell() {
+<h3>Live Camera</h3>
+<img id="camera">
 
-  digitalWrite(BUZZER_PIN, HIGH);
+<script>
+const host = location.hostname;
+document.getElementById("camera").src =
+  "http://" + host + ":81/stream";
 
-  buzzerActive = true;
-  buzzerStart = millis();
+async function checkVisitor() {
+  try {
+    const response = await fetch("/status");
+    const data = await response.json();
 
-  doorbellPressed = true;
-
-  Serial.println("DOORBELL RINGING!");
+    document.getElementById("alert").innerText =
+      data.visitor
+      ? "Visitor detected! Someone pressed your doorbell."
+      : "Waiting for visitor...";
+  } catch(e) {
+    document.getElementById("alert").innerText =
+      "Camera connection unavailable";
+  }
 }
 
-// ==================================
-// CAMERA CONFIGURATION
-// ==================================
+setInterval(checkVisitor, 1000);
+checkVisitor();
+</script>
+</body>
+</html>
+)rawliteral";
 
-void startCamera() {
+// MJPEG streaming handler
+static esp_err_t streamHandler(httpd_req_t *req) {
 
+  camera_fb_t *fb = NULL;
+  char part[64];
+
+  static const char* boundary = "\r\n--frame\r\n";
+  static const char* contentType =
+    "multipart/x-mixed-replace;boundary=frame";
+
+  esp_err_t res = httpd_resp_set_type(req, contentType);
+
+  if (res != ESP_OK) return res;
+
+  while (true) {
+
+    fb = esp_camera_fb_get();
+
+    if (!fb) {
+      return ESP_FAIL;
+    }
+
+    res = httpd_resp_send_chunk(
+      req, boundary, strlen(boundary)
+    );
+
+    if (res == ESP_OK) {
+      size_t len = snprintf(
+        part, sizeof(part),
+        "Content-Type: image/jpeg\r\n"
+        "Content-Length: %u\r\n\r\n",
+        (unsigned int)fb->len
+      );
+
+      res = httpd_resp_send_chunk(req, part, len);
+    }
+
+    if (res == ESP_OK) {
+      res = httpd_resp_send_chunk(
+        req, (const char*)fb->buf, fb->len
+      );
+    }
+
+    esp_camera_fb_return(fb);
+    fb = NULL;
+
+    if (res != ESP_OK) break;
+  }
+
+  return res;
+}
+
+// Start streaming server
+void startCameraStream() {
+
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+
+  config.server_port = 81;
+  config.ctrl_port = 32769;
+
+  httpd_uri_t streamUri = {
+    .uri = "/stream",
+    .method = HTTP_GET,
+    .handler = streamHandler,
+    .user_ctx = NULL
+  };
+
+  if (httpd_start(&streamServer, &config) == ESP_OK) {
+    httpd_register_uri_handler(streamServer, &streamUri);
+  }
+}
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // Camera configuration
   camera_config_t config;
 
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -102,320 +199,84 @@ void startCamera() {
   config.pin_reset = RESET_GPIO_NUM;
 
   config.xclk_freq_hz = 20000000;
-
   config.pixel_format = PIXFORMAT_JPEG;
 
-  config.frame_size = FRAMESIZE_VGA;
-  config.jpeg_quality = 12;
-  config.fb_count = 1;
-
   if (psramFound()) {
+    config.frame_size = FRAMESIZE_VGA;
+    config.jpeg_quality = 12;
     config.fb_count = 2;
+    config.fb_location = CAMERA_FB_IN_PSRAM;
     config.grab_mode = CAMERA_GRAB_LATEST;
+  } else {
+    config.frame_size = FRAMESIZE_QVGA;
+    config.jpeg_quality = 15;
+    config.fb_count = 1;
   }
 
-  esp_err_t result = esp_camera_init(&config);
+  // Initialize camera
+  esp_err_t err = esp_camera_init(&config);
 
-  if (result != ESP_OK) {
-
-    Serial.printf(
-      "Camera initialization failed: 0x%x\n",
-      result
-    );
-
-    while (true) {
-      delay(1000);
-    }
-  }
-
-  Serial.println("Camera initialized successfully!");
-}
-
-// ==================================
-// CAMERA IMAGE PAGE
-// ==================================
-
-void handleCapture() {
-
-  camera_fb_t *fb = esp_camera_fb_get();
-
-  if (!fb) {
-
-    server.send(500, "text/plain",
-                "Camera capture failed");
-
+  if (err != ESP_OK) {
+    Serial.printf("Camera error: 0x%x\n", err);
     return;
   }
 
-  server.sendHeader(
-    "Content-Disposition",
-    "inline; filename=doorbell.jpg"
-  );
-
-  server.sendHeader(
-    "Cache-Control",
-    "no-store"
-  );
-
-  server.send_P(
-    200,
-    "image/jpeg",
-    (const char*)fb->buf,
-    fb->len
-  );
-
-  esp_camera_fb_return(fb);
-}
-
-// ==================================
-// WEBSITE
-// ==================================
-
-void handleHome() {
-
-  String page = R"rawliteral(
-
-  <!DOCTYPE html>
-  <html>
-
-  <head>
-
-    <title>Smart AI Doorbell</title>
-
-    <meta name="viewport"
-    content="width=device-width, initial-scale=1">
-
-    <style>
-
-      body {
-        background: #101820;
-        color: white;
-        text-align: center;
-        font-family: Arial;
-      }
-
-      h1 {
-        color: #00d4ff;
-      }
-
-      img {
-        width: 90%;
-        max-width: 500px;
-        border-radius: 10px;
-      }
-
-      button {
-        background: #00bcd4;
-        color: white;
-        padding: 15px 30px;
-        border: none;
-        border-radius: 8px;
-        font-size: 18px;
-        margin: 10px;
-      }
-
-      #status {
-        color: #00ff88;
-        font-size: 20px;
-      }
-
-    </style>
-
-  </head>
-
-  <body>
-
-    <h1>SMART AI DOORBELL</h1>
-
-    <h3>Camera Live Snapshot</h3>
-
-    <img id="camera" src="/capture">
-
-    <br><br>
-
-    <button onclick="takePicture()">
-      Refresh Camera
-    </button>
-
-    <button onclick="ring()">
-      Ring Doorbell
-    </button>
-
-    <h3 id="status">
-      Doorbell Ready
-    </h3>
-
-    <script>
-
-      function takePicture() {
-
-        document.getElementById("camera").src =
-          "/capture?t=" + Date.now();
-
-      }
-
-      function ring() {
-
-        fetch("/ring");
-
-      }
-
-      async function updateStatus() {
-
-        try {
-
-          const response = await fetch("/status");
-
-          const data = await response.json();
-
-          document.getElementById("status").innerText =
-            data.ringing
-            ? "DOORBELL RINGING!"
-            : "Doorbell Ready";
-
-        }
-
-        catch(error) {
-
-          document.getElementById("status").innerText =
-            "Connection Error";
-
-        }
-
-      }
-
-      setInterval(updateStatus, 1000);
-
-    </script>
-
-  </body>
-
-  </html>
-
-  )rawliteral";
-
-  server.send(200, "text/html", page);
-}
-
-// ==================================
-// RING API
-// ==================================
-
-void handleRing() {
-
-  ringDoorbell();
-
-  server.send(200, "text/plain",
-              "Doorbell activated!");
-}
-
-// ==================================
-// STATUS API
-// ==================================
-
-void handleStatus() {
-
-  String json = "{\"ringing\":";
-
-  json += doorbellPressed ? "true" : "false";
-
-  json += "}";
-
-  server.send(200, "application/json", json);
-}
-
-// ==================================
-// SETUP
-// ==================================
-
-void setup() {
-
-  Serial.begin(115200);
-
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
-
-  pinMode(BUZZER_PIN, OUTPUT);
-
-  digitalWrite(BUZZER_PIN, LOW);
-
-  Serial.println();
-  Serial.println("SMART AI DOORBELL STARTING...");
-
-  // Start camera
-
-  startCamera();
-
-  // Connect WiFi
-
-  WiFi.begin(ssid, password);
-
-  Serial.print("Connecting to WiFi");
-
-  while (WiFi.status() != WL_CONNECTED) {
-
-    delay(500);
-
-    Serial.print(".");
-
+  sensor_t *sensor = esp_camera_sensor_get();
+
+  if (sensor && sensor->id.PID == OV3660_PID) {
+    sensor->set_vflip(sensor, 1);
+    sensor->set_brightness(sensor, 1);
+    sensor->set_saturation(sensor, -2);
   }
 
-  Serial.println();
+  // Connect Wi-Fi
+  WiFi.begin(ssid, password);
+  WiFi.setSleep(false);
 
-  Serial.println("WiFi Connected!");
+  Serial.print("Connecting Wi-Fi");
 
-  Serial.print("IP Address: ");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
 
+  Serial.println("\nWi-Fi connected!");
+
+  Serial.print("Camera IP: ");
   Serial.println(WiFi.localIP());
 
   // Website routes
+  server.on("/", []() {
+    server.send_P(200, "text/html", webpage);
+  });
 
-  server.on("/", handleHome);
+  server.on("/doorbell", HTTP_GET, []() {
+    visitorDetected = true;
+    alertTime = millis();
 
-  server.on("/capture", HTTP_GET, handleCapture);
+    server.send(200, "text/plain", "Visitor detected");
+  });
 
-  server.on("/ring", HTTP_GET, handleRing);
+  server.on("/status", HTTP_GET, []() {
+    if (millis() - alertTime > 30000) {
+      visitorDetected = false;
+    }
 
-  server.on("/status", HTTP_GET, handleStatus);
+    String json = "{\"visitor\":";
+    json += visitorDetected ? "true" : "false";
+    json += "}";
+
+    server.send(200, "application/json", json);
+  });
 
   server.begin();
 
-  Serial.println("Web server started!");
+  startCameraStream();
 
+  Serial.println("Smart Doorbell Ready!");
 }
 
-// ==================================
-// MAIN LOOP
-// ==================================
-
 void loop() {
-
   server.handleClient();
-
-  // Physical button detection
-
-  if (digitalRead(BUTTON_PIN) == LOW) {
-
-    if (millis() - lastButtonTime > debounceDelay) {
-
-      lastButtonTime = millis();
-
-      ringDoorbell();
-
-    }
-
-  }
-
-  // Stop buzzer after 300 milliseconds
-
-  if (buzzerActive &&
-      millis() - buzzerStart >= 300) {
-
-    digitalWrite(BUZZER_PIN, LOW);
-
-    buzzerActive = false;
-
-    doorbellPressed = false;
-
-  }
-
+  delay(2);
 }
