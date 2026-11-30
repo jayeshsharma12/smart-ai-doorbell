@@ -4,8 +4,8 @@
 #include "esp_http_server.h"
 
 // Wi-Fi details
-const char* ssid = "Mercury";
-const char* password = "Cmr1t#2026";
+const char* ssid = "wifi_name ";
+const char* password = "wifi_password";
 
 // AI Thinker ESP32-CAM pin configuration
 #define PWDN_GPIO_NUM     32
